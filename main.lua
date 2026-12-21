@@ -26,6 +26,7 @@ local BooxFrontlightSync = WidgetContainer:extend{
 
 local SETTING_ENABLED = "boox_frontlight_sync_enabled"
 local SETTING_VOLATILE = "boox_frontlight_sync_volatile"
+local SETTING_SHOW_OVERLAY = "boox_frontlight_sync_show_overlay"
 
 local function readBoolSetting(key, default_val)
     if G_reader_settings and G_reader_settings.readSetting then
@@ -51,6 +52,10 @@ local function isVolatileInSettings()
     return readBoolSetting(SETTING_VOLATILE, true)
 end
 
+local function isShowOverlayInSettings()
+    return readBoolSetting(SETTING_SHOW_OVERLAY, false)
+end
+
 local function openLuaFrontLightWidget()
     local ok_fl, FrontLightWidget = pcall(require, "ui/widget/frontlightwidget")
     if ok_fl and FrontLightWidget then
@@ -71,6 +76,8 @@ function BooxFrontlightSync:applyHooksIfEnabled()
     if not BooxLightJNI.state.probed then
         BooxLightJNI.probe()
     end
+
+    BooxLightJNI.show_overlay = isShowOverlayInSettings()
 
     if not BooxLightJNI.state.available then
         logger.warn("[BooxFrontlightSync] Hardware unavailable: " .. tostring(BooxLightJNI.state.reason))
@@ -141,6 +148,7 @@ function BooxFrontlightSync:buildDiagnosticsText()
         "--------------------------------",
         "Plugin enabled: " .. tostring(isEnabledInSettings()),
         "Volatile mode: " .. tostring(isVolatileInSettings()),
+        "Show Boox overlay: " .. tostring(isShowOverlayInSettings()),
         "PowerD hooked: " .. tostring(PowerDBridge.hooked),
         "JNI available: " .. tostring(st.available),
         "Mode: " .. tostring(st.mode),
@@ -237,6 +245,22 @@ function BooxFrontlightSync:addToMainMenu(menu_items)
                         text = next_val
                             and _("Volatile mode enabled: Boox light restores when leaving KOReader.")
                             or _("Volatile mode disabled: KOReader light changes persist globally."),
+                    })
+                end,
+            },
+            {
+                text = _("Show Boox overlay bar"),
+                checked_func = function()
+                    return isShowOverlayInSettings()
+                end,
+                callback = function()
+                    local next_val = not isShowOverlayInSettings()
+                    saveBoolSetting(SETTING_SHOW_OVERLAY, next_val)
+                    BooxLightJNI.show_overlay = next_val
+                    UIManager:show(Notification:new{
+                        text = next_val
+                            and _("Boox brightness/warmth overlay bar enabled.")
+                            or _("Boox brightness/warmth overlay bar suppressed."),
                     })
                 end,
             },

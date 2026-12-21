@@ -20,6 +20,14 @@ BooxLightJNI.LIGHT_TYPE = {
     CTM_BRIGHTNESS = 7,
 }
 
+BooxLightJNI.FLAGS = {
+    NONE = 0,
+    SHOW_DIALOG_UI = 1,
+}
+
+-- When false (default), passes FLAGS.NONE (0) to suppress Boox's side overlay bar.
+BooxLightJNI.show_overlay = false
+
 -- Probe state (populated by probe())
 BooxLightJNI.state = {
     probed = false,
@@ -369,15 +377,18 @@ local function writeLightChannel(env, ffi_mod, cls, light_type, value, ensure_op
     end
 
     local wrote = false
-    if st.has_set_2arg then
+    if st.has_set_3arg then
+        local flags = BooxLightJNI.show_overlay
+            and BooxLightJNI.FLAGS.SHOW_DIALOG_UI
+            or BooxLightJNI.FLAGS.NONE
+        wrote = callStaticVoidMethod(
+            env, cls, "setLightValue", "(III)V",
+            jint(ffi_mod, light_type), jint(ffi_mod, value), jint(ffi_mod, flags)
+        )
+    elseif st.has_set_2arg then
         wrote = callStaticVoidMethod(
             env, cls, "setLightValue", "(II)V",
             jint(ffi_mod, light_type), jint(ffi_mod, value)
-        )
-    elseif st.has_set_3arg then
-        wrote = callStaticVoidMethod(
-            env, cls, "setLightValue", "(III)V",
-            jint(ffi_mod, light_type), jint(ffi_mod, value), jint(ffi_mod, 0)
         )
     end
     return wrote

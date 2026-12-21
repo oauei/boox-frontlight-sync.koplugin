@@ -10,7 +10,8 @@ On modern Onyx Boox devices (Android 11–15), KOReader's built-in `OnyxAdbLight
 
 ## Features
 
-- **Direct JNI Hardware Control**: Calls `DeviceController.getLightValue`, `getMaxLightValue`, `isLightOn`, `setLightValue`, `openFrontLight`, and `closeFrontLight` directly.
+- **Direct JNI Hardware Control**: Calls `DeviceController.getLightValue`, `getMaxLightValue`, `isLightOn`, `setLightValue(type, value, flags)`, `openFrontLight`, and `closeFrontLight` directly.
+- **Silent Updates (Default On)**: Uses `FLAGS_NONE (0)` by default to suppress Boox's side brightness/warmth overlay bar, with an optional menu toggle to re-enable it (`FLAGS_SHOW_DIALOG_UI = 1`).
 - **Automatic Hardware Mode Detection**:
   - **CTM Mode** (`LIGHT_TYPE_CTM_BRIGHTNESS = 7`, `LIGHT_TYPE_CTM_TEMPERATURE = 6`, e.g., NoteAir5C `0..32`).
   - **Dual Warm/Cold Mode** (`LIGHT_TYPE_CTM_COLD = 3`, `LIGHT_TYPE_CTM_WARM = 2`).
