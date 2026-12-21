@@ -280,9 +280,7 @@ function BooxLightJNI.probe(p_android)
         local max_warm = select(1, callStaticIntMethod(env, cls, "getMaxLightValue", "(I)I", jint(ffi_mod, lt.CTM_WARM))) or 0
         local max_fl = select(1, callStaticIntMethod(env, cls, "getMaxLightValue", "(I)I", jint(ffi_mod, lt.FL))) or 0
 
-        local mode = "none"
-        local b_type, w_type = nil, nil
-        local b_max, w_max = 0, 0
+        local mode, b_type, w_type, b_max, w_max
 
         if max_ctm_br > 0 and max_ctm_ct > 0 then
             mode = "ctm"
