@@ -129,13 +129,13 @@ end
 
 function BooxFrontlightSync:onFocusChanged(has_focus)
     if has_focus and isEnabledInSettings() and PowerDBridge.hooked then
-        PowerDBridge.syncFromHardware(true)
+        PowerDBridge.syncFromHardware(true, true)
     end
 end
 
 function BooxFrontlightSync:onShowFlDialog()
     if isEnabledInSettings() and PowerDBridge.hooked then
-        PowerDBridge.syncFromHardware(false)
+        PowerDBridge.syncFromHardware(false, true)
     end
     return false
 end
@@ -270,7 +270,7 @@ function BooxFrontlightSync:addToMainMenu(menu_items)
                     return PowerDBridge.hooked
                 end,
                 callback = function()
-                    PowerDBridge.syncFromHardware(false)
+                    PowerDBridge.syncFromHardware(false, true)
                     openLuaFrontLightWidget()
                 end,
             },
@@ -280,7 +280,7 @@ function BooxFrontlightSync:addToMainMenu(menu_items)
                     return PowerDBridge.hooked
                 end,
                 callback = function()
-                    local ok = PowerDBridge.syncFromHardware(true)
+                    local ok = PowerDBridge.syncFromHardware(true, true)
                     local powerd = Device.getPowerDevice and Device:getPowerDevice() or Device.powerd
                     if ok and powerd then
                         UIManager:show(Notification:new{

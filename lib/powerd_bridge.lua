@@ -1,6 +1,7 @@
 -- lib/powerd_bridge.lua
 -- Hooks KOReader's Device and AndroidPowerD to route brightness/warmth through BooxLightJNI.
--- Supports volatile mode: snapshots Boox hardware state on entry and restores it on pause/suspend/exit.
+-- Supports volatile mode (restores Boox baseline on pause/suspend/exit) while respecting
+-- external brightness/warmth changes made in Boox's Control Center.
 
 local Event = require("ui/event")
 local logger = require("logger")
@@ -13,9 +14,12 @@ local PowerDBridge = {
     _powerd = nil,
     _jni = nil,
     _saved_hw = nil,
+    _last_written_hw = nil,
     _ko_override = nil,
     _dirty = false,
     _restored = false,
+    _last_poll_t = -1,
+    poll_interval_s = 0.15,
 }
 
 local function clamp(val, lo, hi)
@@ -71,12 +75,28 @@ local function snapshotHardware(jni)
     end
     local wm = jni.hasWarmth() and jni.getWarmth() or nil
     return {
-        brightness = { value = br.value, max = br.max, is_on = br.is_on },
+        brightness = { value = br.value, max = br.max, is_on = br.is_on and (br.value > 0) },
         warmth = wm and { value = wm.value, max = wm.max, is_on = wm.is_on } or nil,
     }
 end
 
-local function recordKOReaderOverride(powerd)
+local function snapshotsEqual(a, b)
+    if a == nil or b == nil then return false end
+    local ab, bb = a.brightness, b.brightness
+    if (ab == nil) ~= (bb == nil) then return false end
+    if ab and bb then
+        if ab.is_on ~= bb.is_on then return false end
+        if ab.is_on and ab.value ~= bb.value then return false end
+    end
+    local aw, bw = a.warmth, b.warmth
+    if (aw == nil) ~= (bw == nil) then return false end
+    if aw and bw then
+        if aw.value ~= bw.value then return false end
+    end
+    return true
+end
+
+local function recordKOReaderOverride(powerd, jni)
     if not powerd then return end
     PowerDBridge._dirty = true
     PowerDBridge._restored = false
@@ -85,6 +105,20 @@ local function recordKOReaderOverride(powerd)
         warmth = powerd.fl_warmth,
         is_on = (powerd.is_fl_on == true),
     }
+    if jni and jni.state and jni.state.available then
+        local br_on = (powerd.is_fl_on == true) and ((powerd.fl_intensity or 0) > 0)
+        local hw_br = br_on
+            and PowerDBridge.intensityToHW(powerd.fl_intensity, powerd.fl_max, jni.state.brightness_max)
+            or 0
+        local hw_wm = (jni.hasWarmth() and powerd.fl_warmth ~= nil)
+            and PowerDBridge.warmthPctToHW(powerd.fl_warmth, jni.state.warmth_max)
+            or nil
+        PowerDBridge._last_written_hw = {
+            brightness = { value = hw_br, max = jni.state.brightness_max, is_on = br_on },
+            warmth = hw_wm ~= nil and { value = hw_wm, max = jni.state.warmth_max, is_on = (hw_wm > 0) } or nil,
+        }
+    end
+    PowerDBridge._last_poll_t = os.clock()
 end
 
 function PowerDBridge.setVolatile(enabled)
@@ -94,7 +128,9 @@ function PowerDBridge.setVolatile(enabled)
     end
     PowerDBridge.volatile = next_val
     if next_val and PowerDBridge.hooked and PowerDBridge._jni then
-        PowerDBridge._saved_hw = snapshotHardware(PowerDBridge._jni)
+        local snap = snapshotHardware(PowerDBridge._jni)
+        PowerDBridge._saved_hw = snap
+        PowerDBridge._last_written_hw = snap
         PowerDBridge._dirty = false
         PowerDBridge._restored = false
         PowerDBridge._ko_override = nil
@@ -115,6 +151,18 @@ function PowerDBridge.restoreSystemHardware(reason)
     end
     local jni = PowerDBridge._jni
     if not (jni and jni.state and jni.state.available) then
+        return false
+    end
+
+    -- If the user changed brightness/warmth in Boox Control Center since our last write,
+    -- adopt that change instead of overwriting it with an older baseline.
+    local current = snapshotHardware(jni)
+    if current and PowerDBridge._last_written_hw and not snapshotsEqual(current, PowerDBridge._last_written_hw) then
+        PowerDBridge._saved_hw = current
+        PowerDBridge._last_written_hw = current
+        PowerDBridge._dirty = false
+        PowerDBridge._ko_override = nil
+        logger.info("[BooxFrontlightSync] Detected external Control Center change before " .. tostring(reason or "leave") .. "; preserving it")
         return false
     end
 
@@ -149,12 +197,24 @@ function PowerDBridge.onAppResume()
     local powerd = PowerDBridge._powerd
 
     if PowerDBridge.volatile and PowerDBridge._restored then
-        -- Re-snapshot external Boox system state in case the user adjusted it in another app
         local latest_sys = snapshotHardware(jni)
+        local prev_saved = PowerDBridge._saved_hw
+        PowerDBridge._restored = false
+
+        -- If the user adjusted Boox Control Center while away, respect that new setting
+        -- instead of clobbering it with KOReader's old override.
+        if latest_sys and prev_saved and not snapshotsEqual(latest_sys, prev_saved) then
+            PowerDBridge._saved_hw = latest_sys
+            PowerDBridge._last_written_hw = latest_sys
+            PowerDBridge._dirty = false
+            PowerDBridge._ko_override = nil
+            logger.info("[BooxFrontlightSync] Control Center changed while away; adopting new Boox light")
+            return PowerDBridge.syncFromHardware(true, true)
+        end
+
         if latest_sys then
             PowerDBridge._saved_hw = latest_sys
         end
-        PowerDBridge._restored = false
 
         if PowerDBridge._dirty and PowerDBridge._ko_override then
             local ov = PowerDBridge._ko_override
@@ -175,6 +235,7 @@ function PowerDBridge.onAppResume()
             if ov.warmth ~= nil then
                 powerd.fl_warmth = ov.warmth
             end
+            recordKOReaderOverride(powerd, jni)
             logger.info(string.format(
                 "[BooxFrontlightSync] Re-applied KOReader light on resume (intensity=%s%%, warmth=%s%%, on=%s)",
                 tostring(ov.intensity), tostring(ov.warmth), tostring(ov.is_on)
@@ -183,18 +244,29 @@ function PowerDBridge.onAppResume()
         end
     end
 
-    return PowerDBridge.syncFromHardware(true)
+    return PowerDBridge.syncFromHardware(true, true)
 end
 
-function PowerDBridge.syncFromHardware(broadcast)
+function PowerDBridge.syncFromHardware(broadcast, force)
     local powerd = PowerDBridge._powerd
     local jni = PowerDBridge._jni
     if not (PowerDBridge.hooked and powerd and jni and jni.state and jni.state.available) then
         return false
     end
 
+    local now = os.clock()
+    if not force and PowerDBridge._last_poll_t >= 0 and (now - PowerDBridge._last_poll_t) < PowerDBridge.poll_interval_s then
+        return true, false
+    end
+    PowerDBridge._last_poll_t = now
+
+    local snap = snapshotHardware(jni)
+    if not snap then
+        return false
+    end
+
     local changed = false
-    local br = jni.getBrightness()
+    local br = snap.brightness
     if br then
         local new_on = br.is_on and (br.value > 0)
         local new_intensity = PowerDBridge.hwToIntensity(br.value, powerd.fl_max, br.max)
@@ -214,31 +286,32 @@ function PowerDBridge.syncFromHardware(broadcast)
         end
     end
 
-    local wm = nil
-    if jni.hasWarmth() then
-        wm = jni.getWarmth()
-        if wm then
-            local new_warmth = PowerDBridge.hwToWarmthPct(wm.value, wm.max)
-            if powerd.fl_warmth ~= new_warmth then
-                powerd.fl_warmth = new_warmth
-                changed = true
-            end
+    local wm = snap.warmth
+    if wm then
+        local new_warmth = PowerDBridge.hwToWarmthPct(wm.value, wm.max)
+        if powerd.fl_warmth ~= new_warmth then
+            powerd.fl_warmth = new_warmth
+            changed = true
         end
     end
 
-    -- Keep volatile baseline or active override aligned with external Boox shade changes
-    if PowerDBridge.volatile and not PowerDBridge._restored then
-        if not PowerDBridge._dirty and br then
-            PowerDBridge._saved_hw = {
-                brightness = { value = br.value, max = br.max, is_on = br.is_on },
-                warmth = wm and { value = wm.value, max = wm.max, is_on = wm.is_on } or nil,
-            }
-        elseif PowerDBridge._dirty and changed then
-            PowerDBridge._ko_override = {
-                intensity = powerd.fl_intensity or 0,
-                warmth = powerd.fl_warmth,
-                is_on = (powerd.is_fl_on == true),
-            }
+    -- Detect external Control Center changes: adopt as the new Boox baseline and clear volatile override
+    if not PowerDBridge._restored then
+        local external_change = PowerDBridge._last_written_hw ~= nil
+            and not snapshotsEqual(snap, PowerDBridge._last_written_hw)
+        if external_change or not PowerDBridge._dirty then
+            if PowerDBridge.volatile then
+                PowerDBridge._saved_hw = snap
+            end
+            PowerDBridge._last_written_hw = snap
+            if external_change and PowerDBridge._dirty then
+                PowerDBridge._dirty = false
+                PowerDBridge._ko_override = nil
+                logger.info(string.format(
+                    "[BooxFrontlightSync] Adopted Boox Control Center change (intensity=%s%%, warmth=%s%%, on=%s)",
+                    tostring(powerd.fl_intensity), tostring(powerd.fl_warmth), tostring(powerd.is_fl_on)
+                ))
+            end
         end
     end
 
@@ -263,10 +336,13 @@ function PowerDBridge.installHooks(device, powerd, jni, show_lua_dialog_cb, vola
     PowerDBridge._powerd = powerd
     PowerDBridge._jni = jni
     PowerDBridge.volatile = (volatile_mode ~= false)
-    PowerDBridge._saved_hw = PowerDBridge.volatile and snapshotHardware(jni) or nil
+    local initial_snap = snapshotHardware(jni)
+    PowerDBridge._saved_hw = PowerDBridge.volatile and initial_snap or nil
+    PowerDBridge._last_written_hw = initial_snap
     PowerDBridge._ko_override = nil
     PowerDBridge._dirty = false
     PowerDBridge._restored = false
+    PowerDBridge._last_poll_t = -1
 
     -- Snapshot originals for clean restoration
     PowerDBridge._orig = {
@@ -275,6 +351,8 @@ function PowerDBridge.installHooks(device, powerd, jni, show_lua_dialog_cb, vola
         fl_warmth_min = powerd.fl_warmth_min,
         fl_warmth_max = powerd.fl_warmth_max,
         warmth_scale = powerd.warmth_scale,
+        frontlightIntensity = rawget(powerd, "frontlightIntensity"),
+        frontlightWarmth = rawget(powerd, "frontlightWarmth"),
         frontlightIntensityHW = rawget(powerd, "frontlightIntensityHW"),
         setIntensityHW = rawget(powerd, "setIntensityHW"),
         frontlightWarmthHW = rawget(powerd, "frontlightWarmthHW"),
@@ -304,9 +382,23 @@ function PowerDBridge.installHooks(device, powerd, jni, show_lua_dialog_cb, vola
     -- Route Android native light dialog to KOReader's Lua FrontLightWidget (which uses our hooked powerd)
     if type(show_lua_dialog_cb) == "function" then
         device.showLightDialog = function()
-            PowerDBridge.syncFromHardware(false)
+            PowerDBridge.syncFromHardware(false, true)
             show_lua_dialog_cb()
         end
+    end
+
+    -- Live-sync getters so gestures/dialogs/footer always see Boox Control Center edits
+    powerd.frontlightIntensity = function(self)
+        if not device:hasFrontlight() then return 0 end
+        PowerDBridge.syncFromHardware(false, false)
+        if not self.is_fl_on then return 0 end
+        return self.fl_intensity or 0
+    end
+
+    powerd.frontlightWarmth = function(self)
+        if not device:hasNaturalLight() then return 0 end
+        PowerDBridge.syncFromHardware(false, false)
+        return self.fl_warmth or 0
     end
 
     local function ensureBaselineSnapshot()
@@ -344,7 +436,7 @@ function PowerDBridge.installHooks(device, powerd, jni, show_lua_dialog_cb, vola
         else
             self.is_fl_on = (hw_val > 0)
         end
-        recordKOReaderOverride(self)
+        recordKOReaderOverride(self, jni)
     end
 
     powerd.frontlightWarmthHW = function(self)
@@ -360,7 +452,7 @@ function PowerDBridge.installHooks(device, powerd, jni, show_lua_dialog_cb, vola
         if not jni.hasWarmth() then return end
         ensureBaselineSnapshot()
         jni.setWarmth(nat_warmth)
-        recordKOReaderOverride(self)
+        recordKOReaderOverride(self, jni)
     end
 
     powerd.turnOffFrontlightHW = function(self)
@@ -370,7 +462,7 @@ function PowerDBridge.installHooks(device, powerd, jni, show_lua_dialog_cb, vola
         ensureBaselineSnapshot()
         jni.turnOff()
         self.is_fl_on = false
-        recordKOReaderOverride(self)
+        recordKOReaderOverride(self, jni)
         return false
     end
 
@@ -388,12 +480,12 @@ function PowerDBridge.installHooks(device, powerd, jni, show_lua_dialog_cb, vola
         end
         jni.turnOn(hw_br, hw_wm)
         self.is_fl_on = true
-        recordKOReaderOverride(self)
+        recordKOReaderOverride(self, jni)
         return false
     end
 
     PowerDBridge.hooked = true
-    PowerDBridge.syncFromHardware(false)
+    PowerDBridge.syncFromHardware(false, true)
     logger.info(string.format(
         "[BooxFrontlightSync] PowerD hooks installed (intensity=%s%%, warmth=%s%%, on=%s, volatile=%s)",
         tostring(powerd.fl_intensity), tostring(powerd.fl_warmth),
@@ -418,6 +510,8 @@ function PowerDBridge.removeHooks()
         powerd.fl_warmth_min = orig.fl_warmth_min
         powerd.fl_warmth_max = orig.fl_warmth_max
         powerd.warmth_scale = orig.warmth_scale
+        powerd.frontlightIntensity = orig.frontlightIntensity
+        powerd.frontlightWarmth = orig.frontlightWarmth
         powerd.frontlightIntensityHW = orig.frontlightIntensityHW
         powerd.setIntensityHW = orig.setIntensityHW
         powerd.frontlightWarmthHW = orig.frontlightWarmthHW
@@ -439,9 +533,11 @@ function PowerDBridge.removeHooks()
     PowerDBridge._powerd = nil
     PowerDBridge._jni = nil
     PowerDBridge._saved_hw = nil
+    PowerDBridge._last_written_hw = nil
     PowerDBridge._ko_override = nil
     PowerDBridge._dirty = false
     PowerDBridge._restored = false
+    PowerDBridge._last_poll_t = -1
     logger.info("[BooxFrontlightSync] PowerD hooks removed")
 end
 
